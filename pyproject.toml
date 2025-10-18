@@ -1,0 +1,12 @@
+[project]
+name = "rlfromscratch"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "datasets>=4.2.0",
+    "torch>=2.9.0",
+    "torchrun>=0.2.9",
+    "wandb>=0.22.2",
+]

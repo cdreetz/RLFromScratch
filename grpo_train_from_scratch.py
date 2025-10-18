@@ -8,8 +8,11 @@ import torch.nn.functional as F
 from transformers import AutoTokenizer, AutoModelForCausalLM
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
-from datasets import load_from_disk
+from datasets import load_from_disk, load_dataset
 from torch.utils.data import Dataset, DataLoader
+import wandb
+
+wandb.init()
 
 # extract the true answer 
 def extract_hash_answer(text: str) -> str | None:
@@ -100,10 +103,17 @@ num_epochs = 1               # Number of training epochs
 weight_decay = 0.1  
 initial_learning_rate = 1e-5
 
+use_kl = True
+token_importance = True
+use_dr_grpo = True
+use_gspo = False
+sequence_importance = False
+assert(token_importance != sequence_importance)
+
 # --------------------------------------
 # Load Model & Tokenizer
 # --------------------------------------
-model_name = "Your_favorite_model" # what I use: Llama-3.2-1B-Instruct
+model_name = "Qwen/Qwen2.5-1.5B-Instruct"
 # Load tokenizer
 tokenizer = AutoTokenizer.from_pretrained(model_name)
 # Ensure pad token is defined (use eos as pad)
@@ -144,6 +154,21 @@ optimizer.zero_grad(set_to_none = True)
 # Prepare Log
 # --------------------------------------
 if master_process:
+    wandb.init(
+        project="grpo-training",
+        name=f"grpo-qwen2.5-1.5b-{rank}",
+        config={
+            "model_name": model_name,
+            "batch_size": batch_size,
+            "G": K,
+            "ppo_epochs": ppo_epochs,
+            "kl_coef": kl_coef if use_kl else 0,
+            "use_kl": use_kl,
+            "learning_rate": initial_learning_rate,
+            "ppo_clip_range": ppo_clip_range,
+        }
+    )
+
     log_dir = ".../grpo_models"
     os.makedirs(log_dir, exist_ok=True)
     log_file = os.path.join(log_dir, f"log.txt")
@@ -154,7 +179,8 @@ if master_process:
 # Load and Shard Dataset
 # --------------------------------------
 # Load GSM8K training split
-train_data = load_from_disk('gsm8k_data/')["train"]
+#train_data = load_from_disk('gsm8k_data/')["train"]
+train_data = load_dataset('openai/gsm8k', 'main')["train"]
 
 class WrapperDataset(Dataset):
     """Dataset wrapper for preference data: yields (prompt, answer) pairs."""
@@ -286,15 +312,38 @@ for epoch in range(num_epochs):
         batch_answers = [extract_xml_answer(batch_responses[i]) for i in range(len(batch_responses))] # (batch_size*K, generated_answer_length) str
         answers_K = [a for a in answers for _ in range(K)]
         assert len(batch_answers) == len(answers_K)
+
         batch_format_scores = compute_format_score(batch_responses) # (batch_size*K, 1)
         batch_reward_scores = compute_reward(batch_answers, answers_K) # (batch_size*K, 1)
         batch_rewards = torch.tensor([bfs + brs for bfs, brs in zip(batch_format_scores, batch_reward_scores)], dtype=torch.float16)
         batch_rewards = batch_rewards.view(batch_size, K) # (batch_size, K)
-        batch_advantages = (batch_rewards - batch_rewards.mean(dim = -1, keepdim = True)) / batch_rewards.std(dim = -1, keepdim = True).clamp_min(1e-6)
+
+        if use_dr_grpo:
+            batch_advantages = batch_rewards - batch_rewards.mean(dim=-1, keepdim=True)
+        else:
+            batch_advantages = (batch_rewards - batch_rewards.mean(dim = -1, keepdim = True)) / batch_rewards.std(dim = -1, keepdim = True).clamp_min(1e-6)
+
         batch_advantages = batch_advantages.to(local_rank) # (batch_size, K)
         assert batch_advantages.shape == (batch_size, K)
-        batch_advantages = batch_advantages.unsqueeze(2).expand_as(logprobs_ref) # [batch_size, K, seq_len - 1]
-        assert batch_advantages.shape == logprobs_ref.shape
+
+        if not use_gspo:
+            batch_advantages = batch_advantages.unsqueeze(2).expand_as(logprobs_ref) # [batch_size, K, seq_len - 1]
+            assert batch_advantages.shape == logprobs_ref.shape
+
+        if master_process:
+            wandb.log({
+                "mean_raw_reward": batch_rewards.mean().item(),
+                "std_raw_reward": batch_rewards.std().item(),
+                "mean_advantage": batch_advantages.mean().item() if use_gspo else batch_advantages[:,:,0].mean().item(),
+                "std_advantage": batch_advantages.std().item() if use_gspo else batch_advantages[:,:,0].mean().item(),
+                "min_reward": batch_rewards.min().item(),
+                "max_reward": batch_rewards.max().item(),
+                "mean_format_score": torch.tensor(batch_format_scores).mean().item(),
+                "mean_task_score": torch.tensor(batch_reward_scores).mean().item(),
+                "step": step
+            })
+
+
         # --------------------------------------
         # PPO Update: multiple epochs per batch
         # --------------------------------------
@@ -317,35 +366,73 @@ for epoch in range(num_epochs):
             # Compute GRPO loss
             # --------------------------------------
             valid_mask = batch_action_mask[:, :-1].contiguous().float().view(batch_size, K, -1) # [batch_size, K, seq_len - 1] # This is because the default pytorch average is not taken over the valid tokens 
+
             # compute prob ratios
             ratio = torch.exp(logprobs_new - logprobs_old) # [batch_size, K, seq_len - 1]
             ratio_clipped = torch.clamp(ratio, 1.0 - ppo_clip_range, 1.0 + ppo_clip_range) # [batch_size, K, seq_len - 1]
-            individual_ppo_reward = torch.min(ratio * batch_advantages, ratio_clipped * batch_advantages) # [batch_size, K, seq_len - 1]
+
+            if master_process:
+                clipped_fraction = ((ratio - ratio_clipped).abs() > 1e-8).float().mean().item()
+                wandb.log({
+                    "clipped_fraction": clipped_fraction,
+                    "mean_ratio": ratio.mean().item(),
+                    "step": step,
+                    "ppo_epoch": ppo_epoch
+                })
+
+
+            individual_ppo_reward = torch.min(
+                ratio * batch_advantages, 
+                ratio_clipped * batch_advantages
+            ) # [batch_size, K, seq_len - 1]
+
             # compute KL penalty
-            ratio_ref_log = logprobs_ref - logprobs_new # [batch_size, K, seq_len - 1]
-            ratio_ref = torch.exp(ratio_ref_log) # [batch_size, K, seq_len - 1]
-            individual_kl_penality = ratio_ref - ratio_ref_log - 1 # [batch_size, K, seq_len - 1]
-            # compute the overall GRPO loss
-            sum_loss_ave_response = (individual_ppo_reward - kl_coef * individual_kl_penality).sum(dim = -1) # [batch_size, K]
-            count_ave_response = valid_mask.sum(dim = -1) # [batch_size, K]
-            reward_ave_response = sum_loss_ave_response / count_ave_response # [batch_size, K]
+            if use_kl:
+                ratio_ref_log = logprobs_ref - logprobs_new # [batch_size, K, seq_len - 1]
+                ratio_ref = torch.exp(ratio_ref_log) # [batch_size, K, seq_len - 1]
+                individual_kl_penalty = ratio_ref - ratio_ref_log - 1 # [batch_size, K, seq_len - 1]
+
+                mean_kl = (individual_kl_penalty * valid_mask).sum() / valid_mask.sum()
+
+                if master_process:
+                    wandb.log({
+                        "mean_token_kl": mean_kl.item(),
+                        "max_token_kl": individual_kl_penalty.max().item(),
+                        "step": step,
+                        "ppo_epoch": ppo_epoch
+                    })
+
+                sum_loss_ave_response = (individual_ppo_reward - kl_coef * individual_kl_penalty).sum(dim = -1) # [batch_size, K]
+            else:
+                sum_loss_ave_response = individual_ppo_reward.sum(dim=-1)
+
+            if use_dr_grpo:
+                reward_ave_response = sum_loss_ave_response.mean(dim=-1)
+            else:
+                count_ave_response = valid_mask.sum(dim = -1) # [batch_size, K]
+                reward_ave_response = sum_loss_ave_response / count_ave_response # [batch_size, K]
+
             grpo_loss = -reward_ave_response.mean()
-            # --------------------------------------
-            # Record and log loss
-            # --------------------------------------
-            loss_ = 0.0
-            loss_ += grpo_loss.detach()
+
+            #loss_ = 0.0
+            loss_ = grpo_loss.detach()
             dist.all_reduce(loss_, op=dist.ReduceOp.AVG)
-            if master_process :
-                print(f'grpo training loss at step {step} with ppo epoch {ppo_epoch} is: {loss_:.4f}')
-                with open(log_file, "a") as f:
-                    f.write(f'grpo training loss at step {step} with ppo epoch {ppo_epoch} is: {loss_:.4f}\n')
-            # --------------------------------------
-            # Optimization Step
-            # --------------------------------------
+
+            lr = get_lr(step, max_steps)
+
+            if master_process:
+                print(f'training loss at step {step} with ppo epoch {ppo_epoch} is {loss_:.4f}')
+
+                wandb.log({
+                    "train_loss": loss_.item(),
+                    "mean_final_reward": reward_ave_response.mean().item(),
+                    "learning_rate": lr,
+                    "step": step,
+                    "ppo_epoch": ppo_epoch
+                })
+
             grpo_loss.backward()
             torch.nn.utils.clip_grad_norm_(policy_model.parameters(), max_norm = max_grad_norm)
-            lr = get_lr(step, max_steps)
             for param_group in optimizer.param_groups:
                 param_group['lr'] = lr
             optimizer.step()
@@ -357,6 +444,8 @@ for epoch in range(num_epochs):
             policy_model.module.save_pretrained(ckpt_dir)
             tokenizer.save_pretrained(ckpt_dir)
 
+if master_process:
+    wandb.finish()
 
 dist.barrier()
 dist.destroy_process_group()    
